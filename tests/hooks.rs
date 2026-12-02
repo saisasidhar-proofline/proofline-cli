@@ -17,6 +17,10 @@ const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const REPOSITORY: &str = "0190f3a0-0000-7000-8000-000000000022";
 const REVIEW: &str = "0190f3a0-0000-7000-8000-000000000033";
 const TOKEN: &str = "hook-test-token";
+/// The commit every patch review in these tests is based on.
+const PATCH_BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+/// The head every CODE record in these tests was read at.
+const CODE_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
 type Uploads = Arc<Mutex<Vec<Value>>>;
 /// Hook settings, the console's origin, the expected exit code and the
@@ -127,6 +131,7 @@ async fn serve_reads(
                         "id": REVIEW,
                         "kind": "PATCH",
                         "status": status,
+                        "base_commit_sha": PATCH_BASE,
                         "assessment_count": assessment_count,
                         "assessments": [{
                             "id": "0190f3a0-0000-7000-8000-000000000044",
@@ -140,8 +145,8 @@ async fn serve_reads(
                         document["code_assessment"] = json!({
                             "id": "0190f3a0-0000-7000-8000-000000000066",
                             "status": code_status,
-                            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-                            "head_commit_sha": "89abcdef0123456789abcdef0123456789abcdef",
+                            "base_commit_sha": PATCH_BASE,
+                            "head_commit_sha": CODE_HEAD,
                             "findings": document["assessments"][0]["findings"],
                         });
                         if assessment_count == 0 {
@@ -651,6 +656,63 @@ async fn the_timeout_keeps_the_latest_read() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(
         text.contains("blocked this commit: a finding at or above SERIOUS."),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_finding_cited_off_the_reviewed_head_says_where_it_was_read() {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+    let mut cited = findings("SERIOUS", false, "ACTIVE");
+    cited[0]["evidence_refs"] = json!([{
+        "kind": "repository_file",
+        "label": "orders.rs:1",
+        "provenance_status": "VERIFIED_REPOSITORY_READ",
+        "repository_path": "orders.rs",
+        "start_line": 1,
+        "commit_sha": PATCH_BASE,
+    }]);
+    let origin = serve_review(Uploads::default(), "COMPLETED", 1, cited, None).await;
+    let output = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("SERIOUS  orders.rs:1 (base 0123456789ab)  Orders are dropped on retry."),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_code_finding_cited_at_its_assessments_head_prints_a_plain_location() {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+    let mut cited = findings("SERIOUS", true, "ACTIVE");
+    cited[0]["evidence_refs"] = json!([{
+        "kind": "repository_file",
+        "label": "orders.rs:1",
+        "provenance_status": "VERIFIED_REPOSITORY_READ",
+        "repository_path": "orders.rs",
+        "start_line": 1,
+        "commit_sha": CODE_HEAD,
+    }]);
+    // The patch review records no head; its CODE record does.
+    let origin = serve_review(Uploads::default(), "COMPLETED", 0, cited, Some("COMPLETED")).await;
+    let output = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("SERIOUS  orders.rs:1  Orders are dropped on retry."),
         "{text}"
     );
 }
